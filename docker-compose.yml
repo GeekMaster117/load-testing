@@ -1,0 +1,217 @@
+name: loadtesting   # fixed project name so the autoscaler targets this stack
+
+# Number of write queues: the API picks a queue per row with it and the
+# writer runs one worker per queue, so both must use the same value. Only
+# change it while the queues are empty: rows are assigned to queues by
+# hash % this, so changing it with jobs queued can apply writes to the same
+# row out of order.
+x-write-queues: &write-queues 29
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+      POSTGRES_DB: lab
+    command: ["postgres", "-c", "max_connections=30"]
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab -d lab"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: ./app
+    environment:
+      DATABASE_URL: postgres://lab:lab@db:5432/lab
+      REDIS_URL: redis://redis:6379               # cache node
+      QUEUE_REDIS_URL: redis://redis-queue:6379   # write queues and statuses
+      # Soft TTL (randomised ±50%): after it a value is served stale while the
+      # writer refreshes it in the background. Hard TTL (±10%): Redis deletes
+      # the key and the next read waits for the database. See app/shared.js.
+      CACHE_SOFT_TTL_SECONDS: 300
+      CACHE_HARD_TTL_SECONDS: 3600
+      WRITER_CONCURRENCY: *write-queues   # queues writes onto redis-queue itself
+      # Connection budget shared with the writer (see app/shared.js).
+      DB_MAX_CONNECTIONS: 30   # = Postgres max_connections
+      DB_WRITE_RESERVE: 5      # writes' share when reads and writes both wait
+    # Time for the drain (3s) plus in-flight requests (up to 4s) to finish.
+    stop_grace_period: 15s
+    # No host port: replicas are reached through HAProxy.
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-queue:
+        condition: service_healthy
+
+  # Takes the writes the API queued on redis-queue and applies them to
+  # Postgres in batches, then updates the affected cache keys from the written data
+  # (no database reads) and removes the writes' statuses. Keys it can't
+  # update go to the refresher. Not autoscaled.
+  writer:
+    build: ./app
+    command: ["node", "writer.js"]
+    environment:
+      DATABASE_URL: postgres://lab:lab@db:5432/lab
+      REDIS_URL: redis://redis:6379               # cache node
+      QUEUE_REDIS_URL: redis://redis-queue:6379   # write queues and statuses
+      CACHE_SOFT_TTL_SECONDS: 300
+      CACHE_HARD_TTL_SECONDS: 3600
+      # Workers (one queue each) and jobs applied per transaction. The workers
+      # plus the cache refresher compete with API reads for connection slots.
+      # 29 workers + the refresher can fill all 30 slots when reads are idle;
+      # when reads wait, writes are held to DB_WRITE_RESERVE.
+      WRITER_CONCURRENCY: *write-queues   # one worker per queue (see the top)
+      WRITE_BATCH_SIZE: 5000   # cost per batch barely grows with size (merged, bulk statements)
+      DB_MAX_CONNECTIONS: 30
+      DB_WRITE_RESERVE: 5
+    # Lets in-progress batches (3-4s each) finish on shutdown.
+    stop_grace_period: 15s
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis-queue:
+        condition: service_healthy
+
+  # Rebuilds cache keys from the database in bulk: keys the writer couldn't
+  # update from its writes, and keys served past their soft TTL. Uses read
+  # connection slots.
+  refresher:
+    build: ./app
+    command: ["node", "refresher.js"]
+    environment:
+      DATABASE_URL: postgres://lab:lab@db:5432/lab
+      REDIS_URL: redis://redis:6379
+      CACHE_SOFT_TTL_SECONDS: 300
+      CACHE_HARD_TTL_SECONDS: 3600
+      REFRESHERS: 2            # loops, each on its own connection
+      REFRESH_BATCH_SIZE: 2000 # keys per loop per connection
+      DB_MAX_CONNECTIONS: 30
+      DB_WRITE_RESERVE: 5
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # The cache node: cached responses, their versions and locks, stale keys
+  # to refresh, and the connection slots. Capped at 256 MB; volatile-lru
+  # evicts the least recently used keys with an expiry (cached responses,
+  # locks), never the versions or slot sets, which have none. Not persisted:
+  # after a restart the cache starts empty (warm it with app/warm.js).
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no",
+              "--maxmemory", "256mb", "--maxmemory-policy", "volatile-lru"]
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # The queue node: write queues and the status of writes not yet done.
+  # Capped at 128 MB. Never evicts (noeviction): when full it refuses new
+  # writes, which the API answers with 503, rather than dropping queued ones. The append-only file,
+  # on a named volume, keeps queued writes across restarts and recreation.
+  redis-queue:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "yes", "--appendfsync", "everysec",
+              "--maxmemory", "128mb", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis-queue-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  haproxy:
+    image: haproxy:3.2
+    ports:
+      - "3000:80"     # API, load balanced
+      - "8404:8404"   # stats page: http://localhost:8404/stats
+    volumes:
+      - ./haproxy/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    depends_on:
+      - api
+
+  autoscaler:
+    image: docker:cli
+    entrypoint: ["sh", "/project/autoscaler/autoscale.sh"]
+    working_dir: /project
+    environment:
+      MIN_REPLICAS: 1
+      MAX_REPLICAS: 20   # must not exceed the server slots in haproxy.cfg
+      TARGET_PER_REPLICA: 5
+      INTERVAL: 10
+      SCALE_DOWN_COOLDOWN: 60
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - .:/project:ro
+    depends_on:
+      - haproxy
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-remote-write-receiver
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      # Named, so metrics history survives the container being recreated.
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.2.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/k6.json
+    ports:
+      - "3001:3000"
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  # Run on demand: docker compose run --rm k6
+  k6:
+    image: grafana/k6:1.3.0
+    profiles: ["test"]
+    command: run -o experimental-prometheus-rw /scripts/load-test.js
+    environment:
+      K6_PROMETHEUS_RW_SERVER_URL: http://prometheus:9090/api/v1/write
+      K6_PROMETHEUS_RW_TREND_STATS: avg,p(95),p(99),max
+    volumes:
+      - ./k6:/scripts:ro
+    depends_on:
+      - api
+      - prometheus
+
+volumes:
+  pgdata:
+  redis-queue-data:
+  prometheus-data:
